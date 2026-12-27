@@ -1,7 +1,8 @@
 """Live claude processes, kept for the conversations they hold.
 
 A request that goes on from what one has heard, with one message more, is given to
-it; so its prompt cache holds. Any other gets a new one, told the whole of it.
+it, which saves starting one. Any other gets a new one, told the whole of it, which
+finds the same prompt cache.
 
 There are at most `size`, busy and idle together, started as they are needed. To
 start one past that, the idle one least recently used is stopped; with all busy, a

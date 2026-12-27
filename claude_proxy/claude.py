@@ -1,10 +1,9 @@
 """One claude process, which holds one conversation.
 
 claude is a program for people, not an API, but it is the way to use Claude on a
-subscription. It finds a conversation's prompt cache only from its own last
-request, so a new claude for each request would pay for the whole conversation
-again each time. So one is kept from turn to turn (pool.py), and all that is odd
-about driving it stays in here:
+subscription. A request finds the prompt cache only if it begins as an earlier one
+did, so the history is told message by message, and what claude would add is off
+(README.md, Design). All that is odd about driving it stays in here:
 
     start   runs it, in its JSON mode, with none of its own tools or context
     lines   reads what it says, and answers what it asks over MCP
