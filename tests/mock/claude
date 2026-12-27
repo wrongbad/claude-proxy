@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Stands in for Claude Code's CLI, as the proxy drives it: claude -p, with
+stream-json in and out, and the client's tools over MCP on the same pipes. No
+model: the text of the message says what to reply.
+
+    call NAME JSON     a call to that tool (one a line)
+    think              thinking, before the rest
+    stop REASON        ends the reply with that stop_reason
+    fail STATUS        the request fails with that HTTP status
+    hang               starts to reply, and does not finish
+    goon NAME          calls NAME, then goes on without waiting for the result
+    die                exits, saying why on stderr
+
+Otherwise it says "heard: TEXT", or "results: ..." to results alone.
+
+As the real one does: a user line with shouldQuery false gets only a result line;
+a call waits for as long as its result takes; a user line that comes meanwhile is
+taken in with the results.
+
+What it is told it appends to $MOCK_LOG, one JSON object a line.
+"""
+
+import json
+import os
+import pathlib
+import sys
+import threading
+import time
+
+args = sys.argv[1:]
+
+
+def option(name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+assert "-p" in args and option("--input-format") == option("--output-format") == "stream-json"
+assert option("--tools") == "", "its own tools are on"
+model = option("--model")
+system = pathlib.Path(option("--system-prompt-file")).read_text()
+
+
+def log(**entry):
+    if path := os.environ.get("MOCK_LOG"):
+        with open(path, "a") as f:
+            f.write(json.dumps({"pid": os.getpid(), **entry}) + "\n")
+
+
+keys = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_BETAS",
+    "CLAUDE_CODE_EXTRA_BODY",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+    "CLAUDE_CODE_DISABLE_ATTACHMENTS",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+)
+config = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR", "/nonexistent")) / ".claude.json"
+profile = json.loads(config.read_text()) if config.exists() else None
+log(
+    event="start",
+    model=model,
+    system=system,
+    env={k: os.environ[k] for k in keys if k in os.environ},
+    profile=profile,
+)
+# Signed in, and with no profile yet: it fetches one, as the real one does.
+credentials = os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+if credentials and profile is None:
+    account = {"emailAddress": "someone@example.com", "accountUuid": "u-1"}
+    config.write_text(json.dumps({"userID": "id-1", "oauthAccount": account, "projects": {"x": 1}}))
+
+messages, tools = [], []
+requests = {}  # what we asked the proxy, by request_id: called with its answer
+waiting, results, more = [], {}, []  # calls without a result yet; the results; what came meanwhile
+lock = threading.RLock()
+
+
+def out(**line):
+    with lock:
+        print(json.dumps(line), flush=True)
+
+
+def ask(method, then, **params):
+    id = f"req_{len(requests)}"
+    requests[id] = then
+    message = {"jsonrpc": "2.0", "id": len(requests), "method": method, "params": params}
+    request = {"subtype": "mcp_message", "server_name": "proxy", "message": message}
+    out(type="control_request", request_id=id, request=request)
+
+
+def event(**e):
+    out(type="stream_event", event=e, parent_tool_use_id=None)
+
+
+def stream(blocks, stop):
+    """A reply, as the API streams it."""
+    size = len(json.dumps(messages))
+    usage = {"input_tokens": size, "output_tokens": 1}
+    message = {
+        "id": f"msg_{os.urandom(8).hex()}",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [],
+        "stop_reason": None,
+        "stop_sequence": None,
+        "usage": usage,
+    }
+    event(type="message_start", message=message)
+    for i, block in enumerate(blocks):
+        match block["type"]:
+            case "text":
+                start = {"type": "text", "text": ""}
+                half = len(block["text"]) // 2
+                deltas = [
+                    {"type": "text_delta", "text": part}
+                    for part in (block["text"][:half], block["text"][half:])
+                ]
+            case "thinking":
+                start = {"type": "thinking", "thinking": "", "signature": ""}
+                deltas = [
+                    {"type": "thinking_delta", "thinking": block["thinking"]},
+                    {"type": "signature_delta", "signature": block["signature"]},
+                ]
+            case "tool_use":
+                start = {**block, "input": {}}
+                data = json.dumps(block["input"])
+                deltas = [
+                    {"type": "input_json_delta", "partial_json": part}
+                    for part in (data[:3], data[3:])
+                ]
+        event(type="content_block_start", index=i, content_block=start)
+        for delta in deltas:
+            event(type="content_block_delta", index=i, delta=delta)
+        event(type="content_block_stop", index=i)
+    if stop is None:  # hang
+        time.sleep(3600)
+    event(type="message_delta", delta={"stop_reason": stop, "stop_sequence": None}, usage=usage)
+    event(type="message_stop")
+
+
+def reply():
+    log(event="request", messages=messages)
+    last = messages[-1]["content"]
+    said = [b["text"] for b in last if b["type"] == "text"]
+    lines = "\n".join(said).splitlines()
+    words = [line.split(" ", 2) for line in lines]
+    blocks, stop = [], "end_turn"
+    for word in words:
+        match word:
+            case ["die"]:
+                print("mock: dying", file=sys.stderr, flush=True)
+                os._exit(1)
+            case ["fail", status]:
+                return out(
+                    type="result",
+                    is_error=True,
+                    api_error_status=int(status),
+                    result=f"API Error: {status} as asked",
+                )
+            case ["think"]:
+                blocks.append({"type": "thinking", "thinking": "hmm", "signature": "sig"})
+            case ["call" | "goon", name, *rest]:
+                id = f"toolu_{os.urandom(6).hex()}"
+                input = json.loads(rest[0]) if rest else {}
+                blocks.append({"type": "tool_use", "id": id, "name": name, "input": input})
+                stop = "tool_use"
+    if ["hang"] in words:
+        return stream([{"type": "text", "text": "waiting"}], None)
+    stops = [word[1] for word in words if word[0] == "stop"]
+    if not any(b["type"] == "tool_use" for b in blocks):
+        got = [
+            " ".join(c.get("text", c["type"]) for c in b["content"])
+            for b in last
+            if b["type"] == "tool_result"
+        ]
+        text = f"heard: {lines[-1]}" if said else f"results: {' | '.join(got)}"
+        blocks.append({"type": "text", "text": text})
+    if stops:
+        stop = stops[0]
+    messages.append({"role": "assistant", "content": blocks})
+    calls = [b for b in blocks if b["type"] == "tool_use"]
+    if stop == "tool_use" and not any(word[0] == "goon" for word in words):
+        waiting.extend(c["id"] for c in calls)
+    stream(blocks, stop)
+    if stop == "end_turn":
+        return out(type="result", is_error=False, result="")
+    if any(word[0] == "goon" for word in words):  # answers the call itself
+        stream([{"type": "text", "text": "went on"}], "end_turn")
+        return out(type="result", is_error=False, result="")
+    for call in calls if stop == "tool_use" else []:
+        ask(
+            "tools/call",
+            lambda answer, id=call["id"]: answered(id, answer),
+            name=call["name"],
+            arguments=call["input"],
+            _meta={"claudecode/toolUseId": call["id"]},
+        )
+
+
+def answered(id, answer):
+    content = [
+        {"type": "text", "text": c["text"]}
+        if c["type"] == "text"
+        else {
+            "type": "image",
+            "source": {"type": "base64", "media_type": c["mimeType"], "data": c["data"]},
+        }
+        for c in answer["content"]
+    ]
+    result = {"type": "tool_result", "tool_use_id": id, "content": content}
+    results[id] = result | ({"is_error": True} if answer.get("isError") else {})
+    if all(id in results for id in waiting):
+        messages.append({"role": "user", "content": [*(results[id] for id in waiting), *more]})
+        waiting.clear(), results.clear(), more.clear()
+        threading.Thread(target=reply, daemon=True).start()
+
+
+def listed(answer):
+    tools.extend(answer["tools"])
+    log(event="tools", tools=tools)
+    ready.set()
+
+
+ready = threading.Event()
+
+
+def query():
+    ready.wait()
+    reply()
+
+
+for line in sys.stdin:
+    line = json.loads(line)
+    match line["type"]:
+        case "control_request":
+            about = {}
+            if line["request"]["subtype"] == "initialize":
+                ask("tools/list", listed)
+            else:
+                about = {"rawMaxTokens": int(os.environ.get("MOCK_LIMIT", "200000"))}
+            out(
+                type="control_response",
+                response={
+                    "subtype": "success",
+                    "request_id": line["request_id"],
+                    "response": about,
+                },
+            )
+        case "control_response":
+            answer = line["response"]["response"]["mcp_response"]["result"]
+            requests[line["response"]["request_id"]](answer)
+        case "assistant":
+            assert line["message"].get("model") == model, "its thinking would be dropped"
+            messages.append({k: line["message"][k] for k in ("role", "content")})
+        case "user":
+            assert line.get("client_composed"), "a / would be taken for a command"
+            if waiting:
+                more.extend(line["message"]["content"])
+                continue
+            messages.append(line["message"])
+            if line.get("shouldQuery") is False:
+                out(type="result", is_error=False, result="")
+            else:
+                threading.Thread(target=query, daemon=True).start()
