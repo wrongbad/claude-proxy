@@ -23,6 +23,7 @@ What it is told it appends to $MOCK_LOG, one JSON object a line.
 import json
 import os
 import pathlib
+import signal
 import sys
 import threading
 import time
@@ -58,6 +59,18 @@ keys = (
 )
 config = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR", "/nonexistent")) / ".claude.json"
 profile = json.loads(config.read_text()) if config.exists() else None
+
+
+def ends(*_):
+    """As the real one does, it writes to its config as it ends."""
+    if "CLAUDE_CONFIG_DIR" in os.environ:
+        time.sleep(0.1)
+        config.parent.mkdir(parents=True, exist_ok=True)
+        (config.parent / "last-words").write_text("bye")
+    os._exit(0)
+
+
+signal.signal(signal.SIGTERM, ends)
 log(
     event="start",
     model=model,

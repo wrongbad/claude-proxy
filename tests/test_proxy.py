@@ -291,3 +291,16 @@ def test_your_email_is_not_told(start, tmp_path):
         "userID": "id-1",
         "oauthAccount": {"emailAddress": "", "accountUuid": "u-1"},
     }
+
+
+def test_nothing_is_left_behind(start, tmp_path):
+    """Each claude has a directory of its own, which goes when it does."""
+    (tmp_path / "claude").mkdir()
+    (tmp_path / "claude" / ".credentials.json").write_text("{}")
+    proxy = start("--pool", "1")
+    proxy.ask("evicted by the next")
+    proxy.ask("stop max_tokens")
+    proxy.ask("there when the proxy ends")
+    until(lambda: len(list(tmp_path.glob("claude-proxy-*"))) == 1, why="those that ended left some")
+    proxy.stop()
+    assert not list(tmp_path.glob("claude-proxy-*"))

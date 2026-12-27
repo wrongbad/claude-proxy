@@ -242,3 +242,4 @@ def test_the_cache_holds_and_the_email_is_not_told(tmp_path):
         assert read >= written - 20, f"a new claude read {read} of the {written} written"
     finally:
         proxy.stop()
+        shutil.rmtree(tmp_path / "state", ignore_errors=True)  # it has your address

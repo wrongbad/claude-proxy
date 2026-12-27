@@ -202,6 +202,7 @@ class Claude:
         self.results: dict[str, dict] = {}
         self.process = None
         self.dir = None
+        self.stopping: asyncio.Task | None = None
 
     @property
     def alive(self) -> bool:
@@ -241,10 +242,23 @@ class Claude:
             request={"subtype": "get_context_usage", "detail": "summary"},
         )
 
-    def stop(self) -> None:
+    def stop(self) -> asyncio.Task:
+        """Has it end. The task is done when it has, and its directory is gone."""
+        if not self.stopping:
+            self.stopping = asyncio.create_task(self.end())
+        return self.stopping
+
+    async def end(self) -> None:
         if self.alive:
             self.process.terminate()
-        if self.dir:
+        if self.process:
+            try:
+                async with asyncio.timeout(5):
+                    await self.process.wait()
+            except TimeoutError:
+                self.process.kill()
+                await self.process.wait()
+        if self.dir:  # only now: it writes there as it ends
             shutil.rmtree(self.dir, ignore_errors=True)
 
     def say(self, content: list, **line) -> None:

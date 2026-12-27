@@ -67,9 +67,7 @@ class Account:
         except (TimeoutError, Failed) as e:
             log.warning("claude wrote no profile with an email address. %s", e)
         finally:
-            claude.stop()
-            if claude.process:
-                await claude.process.wait()
+            await claude.stop()
         if profile := self.read():
             self.profile = json.dumps(profile)
 

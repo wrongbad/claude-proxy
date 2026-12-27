@@ -47,7 +47,7 @@ class Pool:
         self.size = size
         self.idle: list[Claude] = []  # the least recently used first
         self.busy = 0
-        self.started: set[Claude] = set()  # those that may still run
+        self.started: set[Claude] = set()  # those not yet known to have ended
         self.slots = asyncio.Semaphore(size)  # one for each request being served
 
     def release(self) -> None:
@@ -79,10 +79,10 @@ class Pool:
             if not lease.claude:
                 while self.busy + len(self.idle) > self.size:  # busy counts this one
                     self.idle.pop(0).stop()
-                self.started = {c for c in self.started if c.alive}
+                self.started = {c for c in self.started if not (c.stopping and c.stopping.done())}
                 lease.claude = Claude(setup, self.account.config)
-                await lease.claude.start()
                 self.started.add(lease.claude)
+                await lease.claude.start()
             yield lease
         finally:
             if not lease.kept:
@@ -93,7 +93,4 @@ class Pool:
     async def close(self) -> None:
         """Stops them all, once no request is being served."""
         self.idle.clear()
-        running = [c for c in self.started if c.alive]
-        for claude in running:
-            claude.stop()
-        await asyncio.gather(*(c.process.wait() for c in self.started))
+        await asyncio.gather(*(c.stop() for c in self.started))
