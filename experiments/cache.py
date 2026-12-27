@@ -7,13 +7,13 @@ One conversation, continued four ways, each with claude as it comes and with the
 proxy's settings. Prints what every turn read from the cache and wrote to it.
 Spends a little of your subscription: 40 requests of some 10k tokens.
 
---agent is the harder case, a client's tool and thinking, which only the last two
-ways can carry; with the proxy's settings.
+--agent is the harder case, a client's tool and thinking, the way the proxy does it
+(replay, with its settings).
 
     flatten   a new claude -p per turn, the transcript pasted into one prompt
     resume    a new claude -p --resume per turn, told only the new message
     replay    a new claude per turn, told the history message by message
-    warm      one claude for the whole conversation
+    warm      one claude for the whole conversation, to compare: not what the proxy does
 """
 
 import argparse
@@ -150,19 +150,32 @@ async def resume(config: Config, setup: dict, turns: int):
         yield result["usage"]
 
 
+async def say_more(claude: cli.Claude, content: list) -> None:
+    """Another turn of a claude that is still running, which the proxy never does."""
+    claude.reply = cli.Reply()
+    claude.say(content)
+    async for line in claude.lines():
+        if line["type"] == "stream_event" and line["event"]["type"] not in ("ping", "message_stop"):
+            claude.reply.add(line["event"])
+        elif line["type"] == "result" and claude.reply.message:  # not the turn before's
+            return
+
+
 async def stream_json(config: Config, setup: dict, turns: int, keep: bool):
-    """With the proxy's own code, which replays a history to a new claude."""
+    """With the proxy's own code, which tells a new claude the history."""
     history, claude = [], None
     try:
         for turn in range(1, turns + 1):
             history.append(next_message(history, turn, bool(setup["tools"])))
-            if not claude or not keep:
+            if claude and keep:
+                await say_more(claude, history[-1]["content"])
+            else:
                 if claude:
                     await claude.stop()
                 claude = cli.Claude(setup, lambda dir: config.env)
                 await claude.start()
-            async for _ in claude.turn(history):
-                pass
+                async for _ in claude.turn(history):
+                    pass
             message = claude.reply.message
             history.append({"role": "assistant", "content": message["content"]})
             yield message["usage"] | {"blocks": [b["type"] for b in message["content"]]}
@@ -215,7 +228,7 @@ async def main() -> None:
         account.template = root / "template"
         await account.prepare()
         sides = [(False, "claude as it comes"), (True, "with the proxy's settings")]
-        ways = ["replay", "warm"] if args.agent else list(WAYS)
+        ways = ["replay"] if args.agent else list(WAYS)
         for proxy, title in sides[1:] if args.agent else sides:
             cli.ARGS, cli.ENV = (PROXY_ARGS, PROXY_ENV) if proxy else (PLAIN_ARGS, {})
             config = Config(proxy, account, root / ("proxy" if proxy else "plain"))

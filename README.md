@@ -6,9 +6,9 @@ own agent or script can use a Claude subscription.
 A conversation through an API is many requests, each with the whole history, and
 what keeps that affordable is the prompt cache. The CLI is not an API: whether a
 request finds the cache depends on how the history is given to it. This proxy
-gives it message by message, with everything claude would add turned off, and keeps
-each conversation's `claude` process warm for its next turn. See
-[Design](#design) for the measurements behind that.
+starts a new `claude` for each request, tells it the history message by message,
+with everything claude would add turned off, and so reads from the cache all that
+the request before it sent. See [Design](#design) for the measurements.
 
 For your own use, on your own machine. Anthropic's terms restrict offering
 subscription access to others through third-party tools.
@@ -21,7 +21,7 @@ Claude Code 2.1.358.
 
 ```sh
 git clone https://github.com/wrongbad/claude-proxy && cd claude-proxy
-uv run claude-proxy          # [--port 8377] [--pool 32] [--host 127.0.0.1]
+uv run claude-proxy          # [--port 8377] [--concurrency 32] [--host 127.0.0.1]
 ```
 
 Point any Anthropic client at it. The API key is not looked at, but clients want one.
@@ -93,61 +93,52 @@ with the proxy's settings
   cache entirely.
 
 The harder case is an agent: a client's tool, and thinking that has to come back
-unchanged. Only replay and warm can carry it. On Opus 5.6 (`--agent`), with the
-proxy's settings, both reused everything, over six requests with three tool calls,
-their thinking sent back each time.
+unchanged. On Opus 5.6 (`--agent`), replay with the proxy's settings reused
+everything, over six requests with three tool calls, their thinking sent back each
+time.
 
 So **the cache does not need a warm process**. It needs the history given as
-messages, and nothing added. What a warm process saves is the time to start one and
-tell it the history: on Haiku, 0.57s to the first token against 0.71s to 0.76s for
-a new process, at 4 and at 40 messages.
+messages, and nothing added. A process kept from turn to turn would save only the
+time to start one: on Haiku, 0.57s to the first token against 0.71s to 0.76s for a
+new one, at 4 and at 40 messages. That is not worth keeping live processes and
+matching requests to them.
+
+It would also cost cache hits. A live claude drops a text block of only blank lines,
+which a model may write before a tool call, from what it holds; a replayed one keeps
+it. Going from one to the other would miss the cache from that block on. Telling the
+history the same way every time cannot.
 
 We replay rather than `--resume` because the client's messages are the truth: it
-may edit or branch them, any request can be rebuilt from them alone, and no
+may edit or branch them, any request can be answered from them alone, and no
 conversation is saved on disk.
 
-### The warm pool
+### One claude per request
 
 ```mermaid
-flowchart TD
-    R[request: settings + messages] --> M{idle claude with these settings,<br>holding all but the last message?}
-    M -- yes --> S[give it the last message]
-    M -- no --> N[start a claude, replay the history,<br>give it the last message]
-    S --> T[stream its reply to the client]
-    N --> T
-    T --> K{stopped for end_turn<br>or tool_use?}
-    K -- yes --> P[back in the pool]
-    K -- no --> X[end the process]
+flowchart LR
+    R[request] --> N[start a claude with<br>its settings]
+    N --> H[tell it the history]
+    H --> A[give it the last message]
+    A --> T[stream the reply<br>to the client]
+    T --> X[stop it]
 ```
 
-Each process holds one conversation, and the proxy remembers what that is: the
-messages it was told and the reply it gave. The next request of the conversation
-is those, plus one message, so that is the lookup:
+The process gets `model`, `system`, `tools`, `max_tokens`, `thinking`,
+`output_config`, `fallbacks` and the beta headers when it starts, in an empty
+directory of its own. Each earlier message is then written to it, the assistant's
+as they were said, the user's marked to get no reply. The last one asks for the
+reply, which is streamed on as claude receives it.
 
-- **Settings** must be equal: `model`, `system`, `tools`, `max_tokens`,
-  `thinking`, `output_config`, `fallbacks` and the beta headers. A process gets
-  them when it starts, and cannot change them.
-- **Messages** are compared by meaning: `cache_control`, and writing text as a
-  string or as a block, make no difference. Thinking blocks are not compared, as
-  a live process has its own.
+**Tool calls**: the client's tools are an MCP server that the proxy plays on the
+process's stdin and stdout, so that the model is told of them. A call is never
+answered there. The reply ends with `stop_reason: tool_use`, the process is
+stopped, and the client's `tool_result` comes in its next request, as part of the
+history.
 
-**Tool calls** are what keeps a turn open. The client's tools are an MCP server
-that the proxy plays on the process's stdin and stdout. When the model calls one,
-the client gets `stop_reason: tool_use`, and claude is left waiting for the MCP
-reply. The client's next request brings the `tool_result`, which is that reply,
-and the same process goes on.
-
-A request that matches nothing, because the conversation was edited or branched,
-or the proxy restarted, gets a new process and a replay. So do two things a waiting
-process would not pass on as they are: anything sent beside tool results, and an
-empty result. Either way the cache is found as far as the conversation is unchanged.
-
-Processes are started as needed, at most `--pool` at once. Past that, the idle one
-least recently used is stopped; with all of them busy, a request waits. An idle one
-holds some 25 MB besides the program they share, more with a long conversation.
-Hanging up on a request stops its process. Any stop but `end_turn` or `tool_use`
-ends the process too: left alone, claude would go on by itself after
-`max_tokens` or a refusal, at your cost.
+At most `--concurrency` requests are served at once, and more wait. Hanging up on a
+request stops its process. So does a stop other than `end_turn` or `tool_use`, at
+once: left alone, claude would go on by itself after `max_tokens` or a refusal, at
+your cost.
 
 ## What the model is told
 
@@ -208,18 +199,18 @@ subscription. It listens on localhost, and turns away what a web page could send
 
 ## Hacking
 
-`claude_proxy/claude.py` drives one process, `pool.py` keeps them, `messages.py`
-says what is taken and when two conversations are the same, `server.py` is the HTTP
-side, and `account.py` is the email address.
+`claude_proxy/claude.py` drives one process, `messages.py` says what is taken,
+`server.py` is the HTTP side, and `account.py` is the email address.
 
 ```sh
 uv run pytest                                  # against a mock claude
 AKERN=path/to/akern uv run pytest              # and with akern as the client
 REAL_CLAUDE=1 uv run pytest                    # and the real CLI, on a stand-in API: free
 REAL_SUBSCRIPTION=1 uv run pytest              # and a few small Haiku calls, on yours
+uv run experiments/cache.py                    # the measurements above
 uv run ruff format && uv run ruff check
 ```
 
 How the proxy keeps claude from adding to a request depends on what claude does
-today. After updating it, run the `REAL_` tests, and `experiments/cache.py` for the
-cache.
+today. After updating it, run the `REAL_` tests: they check that every request still
+reads all that was sent before it.

@@ -16,6 +16,7 @@ import pytest
 from conftest import Proxy, calls, result, said, user
 
 CLAUDE = shutil.which("claude")
+PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
 free = pytest.mark.skipif(not os.environ.get("REAL_CLAUDE"), reason="REAL_CLAUDE is not set")
 paid = pytest.mark.skipif(
     not os.environ.get("REAL_SUBSCRIPTION"), reason="REAL_SUBSCRIPTION is not set"
@@ -134,6 +135,8 @@ def plain(messages: list) -> list:
                 got = b.get("content") or []
                 b["content"] = [{"type": "text", "text": got}] if isinstance(got, str) else got
                 b["is_error"] = bool(b.get("is_error"))
+            if b["type"] == "tool_use":
+                b["input"] = json.dumps(b["input"])  # its order is part of the prompt
             blocks.append(b)
         out.append({"role": m["role"], "content": blocks})
     return out
@@ -184,7 +187,20 @@ def test_the_model_is_told_what_the_client_said(faked, api, tmp_path):
     answer = user(result(calls(message)[0], "D"), {"type": "text", "text": "beside"})
     history += [said(message), answer]
     message = turn(history)
-    history += [said(message), user("/clear")]
+    # and what claude might well tidy up, or put away: each would cost the cache
+    blank = {"type": "text", "text": "\n\n"}
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}
+    note = {"type": "text", "media_type": "text/plain", "data": "DOC"}
+    history += [said(message), user("/clear", image, {"type": "document", "source": note})]
+    message = turn(history, [thought, blank, *(use(n) for n in range(10, 22))])
+    answer = user(*(result(c, "long line\n" * 6000) for c in calls(message)))
+    history += [said(message), answer]
+    message = turn(history, [use(30)])
+    history += [said(message), user(result(calls(message)[0], "very long line\n" * 40_000))]
+    message = turn(history, [use(31)])
+    history += [said(message), user(result(calls(message)[0], ""))]
+    message = turn(history)
+    history += [said(message), user("# and on")]
     turn(history)
 
 
@@ -198,7 +214,7 @@ def test_it_does_not_go_on_by_itself(faked, api, stop):
 
 
 @paid
-def test_the_cache_holds_and_the_email_is_not_told(tmp_path):
+def test_every_request_reads_all_that_was_sent_before(tmp_path):
     # the real claude, and your sign-in, which environment() would hide
     yours = {"CLAUDE_CONFIG_DIR": os.path.expanduser("~/.claude")}
     for key in "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN":
@@ -218,28 +234,37 @@ def test_the_cache_holds_and_the_email_is_not_told(tmp_path):
             "tools": tools,
             "system": f"Run {uuid.uuid4()}. Be brief.\n{facts}",  # long enough to be cached
         }
-        history = [user("Where is item 3? Then call shell once.")]
-        message = proxy.ask(history, **settings)
-        written = message.usage.cache_creation_input_tokens
-        assert written > 4096
+        history, sent = [], 0
 
-        history += [said(message), user(*(result(c, "ok " * 300) for c in calls(message)))]
-        message = proxy.ask(history, **settings)
-        assert message.usage.cache_read_input_tokens >= written, "the same claude"
-        written += message.usage.cache_creation_input_tokens
+        def turn(*content) -> list:
+            """One request; the calls in its reply."""
+            nonlocal sent
+            history.append(user(*content))
+            message = proxy.ask(history, **settings)
+            usage = message.usage
+            read = usage.cache_read_input_tokens or 0
+            assert read >= sent - 20, f"request {len(history) // 2 + 1} read {read} of {sent}"
+            sent = read + (usage.cache_creation_input_tokens or 0) + usage.input_tokens
+            history.append(said(message))
+            return calls(message)
 
-        history += [said(message), user("Where is item 5?")]
-        message = proxy.ask(history, **settings)
-        written += message.usage.cache_creation_input_tokens
-        history += [said(message), user("Call shell once.")]
-        message = proxy.ask(history, **settings)
-        written += message.usage.cache_creation_input_tokens
+        def answer(made: list, content="ok " * 300) -> list:
+            return [result(c, content) for c in made] or [{"type": "text", "text": "go on"}]
 
-        beside = {"type": "text", "text": "Then say done."}
-        history += [said(message), user(*(result(c, "ok") for c in calls(message)), beside)]
-        message = proxy.ask(history, **settings)
-        read = message.usage.cache_read_input_tokens
-        assert read >= written - 20, f"a new claude read {read} of the {written} written"
+        made = turn({"type": "text", "text": "Where is item 3? Then call shell once."})
+        assert sent > 4096, "too short to be cached"
+        turn(*answer(made))
+        made = turn({"type": "text", "text": "Call shell 12 times at once, in one reply."})
+        turn(*answer(made))
+        image = {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": PNG},
+        }
+        made = turn({"type": "text", "text": "Call shell once."}, image)
+        turn(*answer(made), {"type": "text", "text": "Then say done."})
+        made = turn({"type": "text", "text": "Call shell once."})
+        turn(*answer(made, ""))
+        turn({"type": "text", "text": "Where is item 5?"})
     finally:
         proxy.stop()
         shutil.rmtree(tmp_path / "state", ignore_errors=True)  # it has your address

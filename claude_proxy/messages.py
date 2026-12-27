@@ -1,5 +1,4 @@
-"""The request: what of the Messages API is taken, in one shape; and what makes
-two conversations the same one.
+"""The request: what of the Messages API is taken, in one shape.
 
 What can not be carried out is refused, never dropped: claude is told the rest.
 """
@@ -85,7 +84,7 @@ def conversation(messages) -> list:
             out.append({"role": role, "content": content})
     check(out and out[-1]["role"] == "user", "the last message must be the user's: no prefill")
 
-    calls: set = set()  # each must be answered by the next message, or claude would wait for good
+    calls: set = set()  # each must be answered by the next message, as the API has it
     for n, message in enumerate(out):
         answers = {b.get("tool_use_id") for b in message["content"] if b["type"] == "tool_result"}
         check(answers == calls, f"messages.{n}: tool_result blocks must answer the calls before")
@@ -138,30 +137,3 @@ def parse(body, betas: str) -> tuple[dict, list]:
         "betas": betas,
     }
     return setup, conversation(body.get("messages"))
-
-
-def essence(block: dict):
-    """What of a block makes a conversation what it is; None if nothing does. Thinking
-    does not: the claude that thought it has it."""
-    match block["type"]:
-        case "thinking" | "redacted_thinking":
-            return None
-        case "text":
-            return {"type": "text", "text": block["text"]} if block["text"] else None
-        case "tool_use":
-            return {k: block.get(k) for k in ("type", "id", "name", "input")}
-        case "tool_result":
-            return {
-                "type": "tool_result",
-                "tool_use_id": block["tool_use_id"],
-                "is_error": bool(block.get("is_error")),
-                "content": [essence(b) for b in block["content"]],
-            }
-    return uncached(block)
-
-
-def canonical(messages: list) -> list:
-    return [
-        {"role": m["role"], "content": [c for b in m["content"] if (c := essence(b))]}
-        for m in messages
-    ]

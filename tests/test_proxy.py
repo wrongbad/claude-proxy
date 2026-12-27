@@ -1,3 +1,4 @@
+import itertools
 import json
 import threading
 
@@ -27,12 +28,49 @@ def test_without_streaming(proxy):
     assert message.stop_reason == "tool_use"
 
 
-def test_one_claude_for_a_conversation(proxy):
-    history = [user("one")]
+def test_each_request_gets_a_claude_of_its_own(proxy):
+    history = [user("think\none")]
     for word in "two", "three":
         history += [said(proxy.ask(history)), user(word)]
     assert text(proxy.ask(history)) == "heard: three"
-    assert len(proxy.starts) == 1
+    assert len(proxy.starts) == 3
+    until(lambda: not any(alive(run["pid"]) for run in proxy.starts), why="one still runs")
+    assert [m["role"] for m in proxy.heard] == ["user", "assistant"] * 2 + ["user"]
+    thought = {"type": "thinking", "thinking": "hmm", "signature": "sig"}
+    assert proxy.heard[1]["content"][0] == thought
+
+
+def test_every_request_begins_as_the_one_before(proxy):
+    """What the prompt cache is found by. Marks for the cache may move, and the same
+    thing may be written another way: claude is told it the same."""
+    mark = {"cache_control": {"type": "ephemeral"}}
+    first = "think\ncall shell\ncall shell"
+    history = [user({"type": "text", "text": first, **mark})]
+
+    def turn(*answer):
+        """One request, and what the client says to its reply."""
+        message = proxy.ask(history, tools=[TOOL])
+        history.extend([said(message), user(*answer)])
+        return message
+
+    message = proxy.ask(history, tools=[TOOL])
+    one, two = calls(message)
+    history[0] = user(first)
+    history += [said(message), user(result(one, "a"), result(two, "b", **mark))]
+    turn({"type": "text", "text": "call shell", **mark})
+    message = proxy.ask(history, tools=[TOOL])
+    beside = {"type": "text", "text": "and this"}
+    history += [said(message), user(result(calls(message)[0]), beside)]
+    turn("call shell")
+    message = proxy.ask(history, tools=[TOOL])
+    history += [said(message), user(result(calls(message)[0], ""))]
+    turn("last")
+    proxy.ask(history, tools=[TOOL])
+
+    told = [request["messages"] for request in proxy.entries("request")]
+    assert len(told) == 7
+    for before, after in itertools.pairwise(told):
+        assert after[: len(before)] == before
 
 
 def test_calls(proxy):
@@ -45,70 +83,11 @@ def test_calls(proxy):
         said(message),
         user(result(two, "second", is_error=True), result(one, [image])),
     ]
-    assert text(proxy.ask(history, tools=[TOOL])) == "results: image | second"
-    assert len(proxy.starts) == 1
+    assert text(proxy.ask(history, tools=[TOOL])) == "results: second | image"
     got = {r["tool_use_id"]: r for r in proxy.heard[-1]["content"]}
     assert got[one.id]["content"] == [image]
     assert got[two.id]["is_error"]
     assert [t["name"] for t in proxy.entries("tools")[0]["tools"]] == ["shell"]
-
-
-def test_reuse_is_by_meaning(proxy):
-    """Marks for the cache, and how the same thing is written, do not make another
-    conversation."""
-    cached = {"type": "ephemeral"}
-    history = [user({"type": "text", "text": "call shell", "cache_control": cached})]
-    message = proxy.ask(history, tools=[TOOL])
-    history = [user("call shell"), said(message), user(result(calls(message)[0], "ok"))]
-    message = proxy.ask(history, tools=[TOOL], cache_control=cached)
-    [done] = history[-1]["content"]
-    done["content"] = [{"type": "text", "text": "ok", "cache_control": cached}]
-    history += [said(message), user("more")]
-    proxy.ask(history, tools=[TOOL])
-    assert len(proxy.starts) == 1
-
-
-def test_conversations_side_by_side(proxy):
-    a, b = [user("a1")], [user("b1")]
-    for n in 2, 3:
-        a += [said(proxy.ask(a)), user(f"a{n}")]
-        b += [said(proxy.ask(b)), user(f"b{n}")]
-    assert len(proxy.starts) == 2
-
-
-def test_an_edited_conversation_is_told_again(proxy):
-    history = [user("think\none")]
-    history += [said(proxy.ask(history)), user("two")]
-    proxy.ask(history)
-    history[0] = user("think\nuno")
-    message = proxy.ask(history)
-    assert text(message) == "heard: two" and len(proxy.starts) == 2
-    assert proxy.heard[0]["content"] == [{"type": "text", "text": "think\nuno"}]
-    assert proxy.heard[1]["content"][0] == {
-        "type": "thinking",
-        "thinking": "hmm",
-        "signature": "sig",
-    }
-
-
-@pytest.mark.parametrize(
-    "other",
-    [
-        {"model": "another"},
-        {"system": "be brief"},
-        {"max_tokens": 200},
-        {"tools": [TOOL]},
-        {"thinking": {"type": "adaptive"}},
-        {"output_config": {"effort": "low"}},
-        {"extra_headers": {"anthropic-beta": "some-beta"}},
-    ],
-    ids=lambda other: next(iter(other)),
-)
-def test_other_settings_other_claude(proxy, other):
-    history = [user("one")]
-    history += [said(proxy.ask(history)), user("two")]
-    proxy.ask(history, **other)
-    assert len(proxy.starts) == 2
 
 
 def test_settings_reach_claude(start):
@@ -136,42 +115,15 @@ def test_settings_reach_claude(start):
     assert "ANTHROPIC_API_KEY" not in env and "ANTHROPIC_BASE_URL" not in env
 
 
-@pytest.mark.parametrize("beside", ["text beside", "an empty result"])
-def test_what_a_waiting_claude_would_change_goes_to_a_new_one(proxy, beside):
-    history = [user("call shell")]
-    message = proxy.ask(history, tools=[TOOL])
-    if beside == "text beside":
-        answer = user(result(calls(message)[0]), {"type": "text", "text": "and this"})
-    else:
-        answer = user(result(calls(message)[0], ""))
-    history += [said(message), answer]
-    proxy.ask(history, tools=[TOOL])
-    first, _ = proxy.starts
-    assert len(proxy.heard) == 3
-    got = proxy.heard[2]["content"]
-    if beside == "text beside":
-        assert [b["type"] for b in got] == ["tool_result", "text"] and got[1]["text"] == "and this"
-    else:
-        assert got[0]["content"] == []
-    until(lambda: not alive(first["pid"]), why="the one it took over from still runs")
+@pytest.mark.parametrize("stop", ["end_turn", "tool_use", "max_tokens", "refusal", "pause_turn"])
+def test_the_claude_of_a_reply_is_stopped(proxy, stop):
+    message = proxy.ask("call shell" if stop == "tool_use" else f"stop {stop}", tools=[TOOL])
+    assert message.stop_reason == stop
+    until(lambda: not alive(proxy.starts[0]["pid"]))
 
 
-def test_least_recently_used_goes(start):
-    proxy = start("--pool", "2")
-    a, b = [user("a")], [user("b")]
-    a += [said(proxy.ask(a)), user("a2")]
-    b += [said(proxy.ask(b)), user("b2")]
-    a += [said(proxy.ask(a)), user("a3")]  # b is now the older
-    proxy.ask("c")
-    first, second, third = (run["pid"] for run in proxy.starts)
-    until(lambda: not alive(second), why="b's still runs")
-    assert alive(first) and alive(third)
-    proxy.ask(a)
-    assert len(proxy.starts) == 3
-
-
-def test_a_full_pool_waits_and_a_hang_up_frees_it(start):
-    proxy = start("--pool", "1")
+def test_so_many_at_once_and_a_hang_up_frees_one(start):
+    proxy = start("--concurrency", "1")
     body = {"model": "test-model", "max_tokens": 9, "messages": [user("hang")], "stream": True}
     answers = []
     other = threading.Thread(target=lambda: answers.append(text(proxy.ask("next"))))
@@ -184,21 +136,6 @@ def test_a_full_pool_waits_and_a_hang_up_frees_it(start):
     other.join(10)
     assert answers == ["heard: next"]
     until(lambda: not alive(proxy.starts[0]["pid"]), why="the hung one still runs")
-
-
-@pytest.mark.parametrize("stop", ["max_tokens", "refusal", "pause_turn"])
-def test_other_stops_end_that_claude(proxy, stop):
-    message = proxy.ask(f"stop {stop}")
-    assert message.stop_reason == stop
-    until(lambda: not alive(proxy.starts[0]["pid"]))
-
-
-def test_a_claude_that_goes_on_by_itself_is_not_kept(proxy):
-    message = proxy.ask("goon shell", tools=[TOOL])
-    assert message.stop_reason == "tool_use"
-    history = [user("goon shell"), said(message), user(result(calls(message)[0], "late"))]
-    assert text(proxy.ask(history, tools=[TOOL])) == "results: late"
-    assert len(proxy.starts) == 2
 
 
 @pytest.mark.parametrize("stream", [True, False])
@@ -270,12 +207,6 @@ def test_model_limit(start):
     assert proxy.client.models.retrieve("test-model").max_input_tokens == 1234
 
 
-def test_claudes_end_with_the_proxy(proxy):
-    proxy.ask("hi")
-    proxy.stop()
-    until(lambda: not alive(proxy.starts[0]["pid"]))
-
-
 def test_your_email_is_not_told(start, tmp_path):
     """Signed in by a file, claude is given a profile with the address blank, and
     told not to fetch it; it signs in from where it did."""
@@ -294,13 +225,15 @@ def test_your_email_is_not_told(start, tmp_path):
 
 
 def test_nothing_is_left_behind(start, tmp_path):
-    """Each claude has a directory of its own, which goes when it does."""
+    """Each claude has a directory of its own, which goes when it does, also if the
+    proxy ends while one is still ending."""
     (tmp_path / "claude").mkdir()
     (tmp_path / "claude" / ".credentials.json").write_text("{}")
-    proxy = start("--pool", "1")
-    proxy.ask("evicted by the next")
+    proxy = start()
+    proxy.ask("done")
     proxy.ask("stop max_tokens")
-    proxy.ask("there when the proxy ends")
-    until(lambda: len(list(tmp_path.glob("claude-proxy-*"))) == 1, why="those that ended left some")
+    until(lambda: not list(tmp_path.glob("claude-proxy-*")), why="those that ended left some")
+    proxy.ask("done, and the proxy with it")
     proxy.stop()
+    assert not any(alive(run["pid"]) for run in proxy.starts)
     assert not list(tmp_path.glob("claude-proxy-*"))

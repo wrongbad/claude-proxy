@@ -3,6 +3,7 @@
 AKERN=path/to/akern uv run pytest tests/test_akern.py
 """
 
+import itertools
 import os
 import shlex
 import subprocess
@@ -51,6 +52,9 @@ def test_akern_runs_a_command_and_goes_on(proxy, tmp_path):
     finally:
         akern.kill()
 
-    assert len(proxy.starts) == 1, "a new claude has to be told it all again"
+    told = [request["messages"] for request in proxy.entries("request")]
+    assert len(told) == 3
+    for before, after in itertools.pairwise(told):
+        assert after[: len(before)] == before, "the prompt cache would be missed"
     results = [b for m in proxy.heard for b in m["content"] if b["type"] == "tool_result"]
     assert "marker-42" in results[0]["content"][0]["text"]

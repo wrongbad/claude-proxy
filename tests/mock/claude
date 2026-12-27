@@ -8,14 +8,12 @@ model: the text of the message says what to reply.
     stop REASON        ends the reply with that stop_reason
     fail STATUS        the request fails with that HTTP status
     hang               starts to reply, and does not finish
-    goon NAME          calls NAME, then goes on without waiting for the result
     die                exits, saying why on stderr
 
 Otherwise it says "heard: TEXT", or "results: ..." to results alone.
 
 As the real one does: a user line with shouldQuery false gets only a result line;
-a call waits for as long as its result takes; a user line that comes meanwhile is
-taken in with the results.
+after a call it waits for the answer. None is to come: the client runs the tool.
 
 What it is told it appends to $MOCK_LOG, one JSON object a line.
 """
@@ -86,7 +84,6 @@ if credentials and profile is None:
 
 messages, tools = [], []
 requests = {}  # what we asked the proxy, by request_id: called with its answer
-waiting, results, more = [], {}, []  # calls without a result yet; the results; what came meanwhile
 lock = threading.RLock()
 
 
@@ -175,7 +172,7 @@ def reply():
                 )
             case ["think"]:
                 blocks.append({"type": "thinking", "thinking": "hmm", "signature": "sig"})
-            case ["call" | "goon", name, *rest]:
+            case ["call", name, *rest]:
                 id = f"toolu_{os.urandom(6).hex()}"
                 input = json.loads(rest[0]) if rest else {}
                 blocks.append({"type": "tool_use", "id": id, "name": name, "input": input})
@@ -193,42 +190,22 @@ def reply():
         blocks.append({"type": "text", "text": text})
     if stops:
         stop = stops[0]
-    messages.append({"role": "assistant", "content": blocks})
-    calls = [b for b in blocks if b["type"] == "tool_use"]
-    if stop == "tool_use" and not any(word[0] == "goon" for word in words):
-        waiting.extend(c["id"] for c in calls)
     stream(blocks, stop)
     if stop == "end_turn":
         return out(type="result", is_error=False, result="")
-    if any(word[0] == "goon" for word in words):  # answers the call itself
-        stream([{"type": "text", "text": "went on"}], "end_turn")
-        return out(type="result", is_error=False, result="")
-    for call in calls if stop == "tool_use" else []:
+    for call in (b for b in blocks if b["type"] == "tool_use" and stop == "tool_use"):
         ask(
             "tools/call",
-            lambda answer, id=call["id"]: answered(id, answer),
+            answered,
             name=call["name"],
             arguments=call["input"],
             _meta={"claudecode/toolUseId": call["id"]},
         )
 
 
-def answered(id, answer):
-    content = [
-        {"type": "text", "text": c["text"]}
-        if c["type"] == "text"
-        else {
-            "type": "image",
-            "source": {"type": "base64", "media_type": c["mimeType"], "data": c["data"]},
-        }
-        for c in answer["content"]
-    ]
-    result = {"type": "tool_result", "tool_use_id": id, "content": content}
-    results[id] = result | ({"is_error": True} if answer.get("isError") else {})
-    if all(id in results for id in waiting):
-        messages.append({"role": "user", "content": [*(results[id] for id in waiting), *more]})
-        waiting.clear(), results.clear(), more.clear()
-        threading.Thread(target=reply, daemon=True).start()
+def answered(answer):
+    print("mock: a call was answered", file=sys.stderr, flush=True)
+    os._exit(1)
 
 
 def listed(answer):
@@ -270,9 +247,6 @@ for line in sys.stdin:
             messages.append({k: line["message"][k] for k in ("role", "content")})
         case "user":
             assert line.get("client_composed"), "a / would be taken for a command"
-            if waiting:
-                more.extend(line["message"]["content"])
-                continue
             messages.append(line["message"])
             if line.get("shouldQuery") is False:
                 out(type="result", is_error=False, result="")

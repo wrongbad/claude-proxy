@@ -1,17 +1,19 @@
-"""One claude process, which holds one conversation.
+"""One claude process, which answers one request.
 
 claude is a program for people, not an API, but it is the way to use Claude on a
-subscription. A request finds the prompt cache only if it begins as an earlier one
-did, so the history is told message by message, and what claude would add is off
+subscription. Each request gets a new one, which is told the history message by
+message, asked for the next reply, and stopped. A request finds the prompt cache
+only if it begins as an earlier one did, so what claude would add is off
 (README.md, Design). All that is odd about driving it stays in here:
 
     start   runs it, in its JSON mode, with none of its own tools or context
     lines   reads what it says, and answers what it asks over MCP
-    turn    tells it what is new, and yields the API's events for its reply
+    turn    tells it the conversation, and yields the API's events for the reply
 
 The client's tools are an MCP server that this module plays on claude's stdin and
-stdout: when the model calls one, the turn ends with the calls, and claude waits;
-the results, in the next request, answer them.
+stdout, so that the model is told of them. A call to one is never answered here:
+the reply ends with it, and the client, which runs the tool, sends the result in
+its next request, as part of the history.
 """
 
 import asyncio
@@ -20,8 +22,6 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
-
-from .messages import canonical, essence
 
 ARGS = [
     "-p",
@@ -70,8 +70,6 @@ ENV = {
     "CLAUDE_CODE_NO_MODEL_FALLBACK": "1",
     "DISABLE_COMPACT": "1",
     "ENABLE_TOOL_SEARCH": "false",  # every tool is sent, none put off
-    "MAX_MCP_OUTPUT_TOKENS": "1000000000",
-    "MCP_TOOL_TIMEOUT": "2147483647",
 }
 # Of its variables that we may have: the rest may be those of a Claude Code we run in.
 KEPT = (
@@ -116,17 +114,6 @@ def environment(setup: dict) -> dict:
     if setup["extra"]:  # merged into each request claude makes
         env["CLAUDE_CODE_EXTRA_BODY"] = json.dumps(setup["extra"])
     return env
-
-
-def mcp(block: dict) -> dict:
-    """A result's block, in MCP's terms."""
-    if block["type"] == "text":
-        return {"type": "text", "text": block["text"]}
-    return {
-        "type": "image",
-        "data": block["source"]["data"],
-        "mimeType": block["source"]["media_type"],
-    }
 
 
 class Reply:
@@ -191,14 +178,8 @@ class Claude:
     def __init__(self, setup: dict, config=lambda dir: {}):
         self.setup = setup  # what it is started with, and keeps
         self.config = config  # given its directory, the variables that say where its config is
-        self.held: list[dict] | None = None  # the conversation, as it has it; None if new
-        self.reusable = False  # whether its last turn left it able to go on
-        self.reply: Reply | None = None
+        self.reply = Reply()
         self.limit = None  # the tokens its context holds, once it has said
-        # By tool_use id: its request for each call that has no result yet, and the
-        # results it has not asked for yet. Which of the two comes first varies.
-        self.asked: dict[str, dict] = {}
-        self.results: dict[str, dict] = {}
         self.process = None
         self.dir = None
         self.stopping: asyncio.Task | None = None
@@ -285,21 +266,8 @@ class Claude:
             },
         )
 
-    def answer(self) -> None:
-        """Answers each call that it has asked for and that has a result."""
-        for id in self.asked.keys() & self.results.keys():
-            result = self.results.pop(id)
-            self.respond(
-                self.asked.pop(id),
-                {
-                    "isError": result.get("is_error", False),
-                    "content": [mcp(b) for b in result["content"]],
-                },
-            )
-
     async def lines(self):
-        """What it says; its MCP requests are answered here, but for calls, which wait
-        for their results. Those are passed on, as a sign that it waits."""
+        """What it says; what it asks over MCP is answered here, all but calls."""
         while text := await self.process.stdout.readline():
             line = json.loads(text)
             match line:
@@ -309,10 +277,8 @@ class Claude:
                 yield line
                 continue
             match line["request"].get("message"):
-                case {"method": "tools/call", "params": params}:
-                    self.asked[params["_meta"]["claudecode/toolUseId"]] = line
-                    yield line
-                    self.answer()
+                case {"method": "tools/call"}:
+                    pass  # left waiting: it is stopped once its reply is in
                 case {"method": "tools/list"}:
                     tools = [
                         {
@@ -351,34 +317,11 @@ class Claude:
                         raise failure(line)
                     break
 
-    async def waits(self) -> bool:
-        """After a reply with calls: whether it waits for their results, as it should,
-        or has gone on by itself, as it does with a call it will not pass on."""
-        if self.asked:
-            return True
-        async for line in self.lines():
-            match line:
-                case {"type": "control_request"}:
-                    return True
-                case {"type": "stream_event", "event": {"type": "message_start"}}:
-                    break
-                case {"type": "result"}:
-                    break
-        return False
-
     async def turn(self, messages: list):
-        """Tells it what is new; yields the events of its reply, as they come, all but
-        message_stop. Then reply.message is the whole of it, and reusable says whether
-        it can go on."""
-        self.reusable, self.reply = False, Reply()
-        new = messages[-1]["content"]
-        if self.held is None:
-            await self.replay(messages[:-1])
-        if self.held is not None and new[0]["type"] == "tool_result":  # it waits for them
-            self.results = {b["tool_use_id"]: b for b in new}
-            self.answer()
-        else:
-            self.say(new)
+        """Tells it the conversation; yields the events of the reply, as they come, all
+        but message_stop. Then reply.message is the whole of it."""
+        await self.replay(messages[:-1])
+        self.say(messages[-1]["content"])
 
         stop = None
         async for line in self.lines():
@@ -387,9 +330,7 @@ class Claude:
                     if event["type"] == "message_start" and self.reply.message:
                         raise Failed("claude: it started its reply over")
                     if event["type"] == "message_stop":
-                        if stop != "end_turn":  # it waits for results, or would go on by itself
-                            break
-                        continue
+                        break
                     if event["type"] != "ping":
                         self.reply.add(event)
                     if event["type"] == "message_delta":
@@ -406,9 +347,3 @@ class Claude:
                     break
         if not (self.reply.message and stop):
             raise Failed("claude: it ended without a reply")
-
-        content = [b for b in self.reply.message["content"] if essence(b)]
-        self.held = canonical([*messages, {"role": "assistant", "content": content}])
-        self.reusable = bool(content) and (
-            stop == "end_turn" or (stop == "tool_use" and not self.results and await self.waits())
-        )
